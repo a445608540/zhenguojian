@@ -41,6 +41,7 @@ import (
 	"time"
 	"sync"
 
+	"zhenguojian/client-v2/internal/mpv"
 	"zhenguojian/client-v2/internal/native"
 	"zhenguojian/client-v2/internal/updater"
 )
@@ -274,6 +275,62 @@ func (rt *sidecarRuntime) handleProtoRequest(req protoRequest, respond func(id *
 	}
 	if req.Method == "__embed_get_wid" {
 		b, _ := json.Marshal(uint64(app.playerSvc.EmbedWid()))
+		respond(req.ID, string(b), nil)
+		return false
+	}
+	// __embed_window_*：顶层视频面窗（Electron 壳专用私有协议面）。实机对照
+	// 实验证明 Electron(DirectComposition) 窗口树无法合成外部进程 D3D 子窗
+	// 内容（mpv 渲染窗存在/可见/矩形正确但屏幕全黑；同 mpv 嵌普通 Win32 窗
+	// 正常），所以视频面改由 sidecar 直接建普通 Win32 顶层窗，Electron 只
+	// 投喂物理像素几何。owner=Electron 主窗 HWND（owned：永压其上、随其消亡）。
+	if req.Method == "__embed_window_ensure" {
+		var owner uint64
+		if len(req.Args) != 1 || json.Unmarshal(req.Args[0], &owner) != nil {
+			respond(req.ID, "", fmt.Errorf("__embed_window_ensure: 需要 1 个参数（owner HWND 数字）"))
+			return false
+		}
+		hwnd, err := mpv.EnsureEmbedSurfaceTop(uintptr(owner))
+		if err != nil {
+			respond(req.ID, "", err)
+			return false
+		}
+		// 建好即把 mpv 下一次 spawn 的 --wid 指过去（等价旧 __embed_set_wid）。
+		app.playerSvc.SetWid(hwnd)
+		appLogEvent("embed-window ensure hwnd=0x%x owner=0x%x", hwnd, owner)
+		b, _ := json.Marshal(uint64(hwnd))
+		respond(req.ID, string(b), nil)
+		return false
+	}
+	if req.Method == "__embed_window_bounds" {
+		var g [5]float64
+		if len(req.Args) != 5 {
+			respond(req.ID, "", fmt.Errorf("__embed_window_bounds: 需要 5 个参数 [x,y,w,h,show]"))
+			return false
+		}
+		bad := false
+		for i := range g {
+			if json.Unmarshal(req.Args[i], &g[i]) != nil {
+				bad = true
+			}
+		}
+		if bad {
+			respond(req.ID, "", fmt.Errorf("__embed_window_bounds: 参数必须是数字"))
+			return false
+		}
+		if err := mpv.EmbedSurfaceBounds(int(g[0]), int(g[1]), int(g[2]), int(g[3]), g[4] != 0); err != nil {
+			respond(req.ID, "", err)
+			return false
+		}
+		respond(req.ID, "ok", nil)
+		return false
+	}
+	if req.Method == "__embed_window_hide" {
+		mpv.EmbedSurfaceHide()
+		respond(req.ID, "ok", nil)
+		return false
+	}
+	if req.Method == "__embed_window_hwnd" {
+		b, _ := json.Marshal(uint64(mpv.EmbedSurfaceHwnd()))
 		respond(req.ID, string(b), nil)
 		return false
 	}

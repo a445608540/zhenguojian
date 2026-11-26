@@ -312,9 +312,11 @@ export const usePlayerStore = defineStore('player', {
 
     /** 核心：drama+chapter 原样对象交 PlayerOpen（Go 内部 resolve，前端不再预解析），index 1 起始 */
     async openEpisode(drama: Drama, ep: number, startPosSec = 0, chapterHint?: Chapter | null) {
+      console.log('[zgj-trace] openEpisode start ep=' + ep + ' t=' + new Date().toISOString())
       let chapter = chapterHint ?? null
       if (!chapter) {
         const detail = await api.detail(drama)
+        console.log('[zgj-trace] detail done ep=' + ep + ' t=' + new Date().toISOString())
         // ?drama=<id> 简写链接只有 id：用详情回填标题/总集数（hasNextEpisode 依赖 episodes）
         if (detail.drama) {
           const d = detail.drama
@@ -364,6 +366,7 @@ export const usePlayerStore = defineStore('player', {
         return
       }
       const snap = await api.playerOpen(drama, chapter, ep, this.quality)
+      console.log('[zgj-trace] playerOpen done ep=' + ep + ' t=' + new Date().toISOString())
       /* ⚠ 发版前本机试跑补：倍速偏好要在这里**先读一次存住**。
          上一版我把判断写成 `if (this.speed !== 1)`，而下一行
          `applySnapshot(snap)` 会用核心回读的 speed（新会话固定 1.0）

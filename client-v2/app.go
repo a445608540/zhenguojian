@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,8 @@ import (
 
 type App struct {
 	ctx context.Context
+	// 播放计划缓存（连播秒开）：Resolver 与 PreloadEpisode 共享。
+	planCache *planCache
 	// V2-3b：播放服务（懒 spawn mpv；生命周期钩子 + 绑定方法均委托它）。
 	playerSvc *player.Service
 	// V2-3：下载与合并服务（轮询事件 + 合并队列；绑定见 bindings_download.go）。
@@ -51,7 +55,7 @@ func NewApp() *App {
 	if exe, err := os.Executable(); err == nil {
 		appRoot = filepath.Dir(exe)
 	}
-	a := &App{}
+	a := &App{planCache: newPlanCache()}
 	dataDir, _ := native.DataDir()
 	// 播放器日志落 DataDir/logs/player.log：体面退出/自动重建/断线这些
 	// 「有声无画/关窗重开」类问题的关键证据链（mpv.log 之外的 Go 侧视角）。
@@ -73,7 +77,7 @@ func NewApp() *App {
 		HWDec: true,
 		Logger: playerLogger,
 		// 播放计划解析走核心 resolve 动作（同 v1 编排：drama/chapter 原样对象 + 1 起始集号）。
-		Resolver: nativePlayerResolver{},
+		Resolver: cachedResolver{cache: a.planCache},
 		// 弹幕抓取适配：本壳唯一允许 import native 的注入点（service 包不依赖 native）。
 		DanmakuSource: player.NewDanmakuSource(native.DanmakuWindow),
 		Emit: func(event string, payload any) {
@@ -635,6 +639,96 @@ func (nativePlayerResolver) Resolve(_ context.Context, req player.Request) (play
 		return player.Plan{}, errors.New("核心未返回可播放地址")
 	}
 	return plan, nil
+}
+
+// planCache 解析结果缓存：连播/换集秒开的关键。hongguo 指纹链路单次实测
+// 15s~60s+（超时 60s 上限），v1 的 preload 只预热上游、URL 从不复用，
+// 切一集就要重跑全链——用户实锤「连播半天切不过去」。缓存 TTL 10 分钟：
+// loopback 代理 URL 会话内稳定，上游令牌过期留足余量；换画质自动失效（key 含画质）。
+type planCache struct {
+	mu    sync.Mutex
+	byKey map[string]cachedPlan
+}
+
+type cachedPlan struct {
+	plan     player.Plan
+	expireAt time.Time
+}
+
+func newPlanCache() *planCache { return &planCache{byKey: make(map[string]cachedPlan)} }
+
+// planKey 由 dramaID + chapter 稳定 ID + 集号 + 画质构成。chapter["id"] 是
+// 上游的稳定标识（跨请求不变，如 hongguo:<book>:<chapter>）；个别源没有
+// id 才退化为整对象哈希（两次 API 取回的对象可能带易变字段，哈希易错位）。
+func planKey(dramaID string, chapter map[string]any, index, quality int) string {
+	if id, _ := chapter["id"].(string); id != "" {
+		return fmt.Sprintf("%s|%s|%d|%d", dramaID, id, index, quality)
+	}
+	ch, _ := json.Marshal(chapter)
+	sum := sha1.Sum(ch)
+	return fmt.Sprintf("%s|%s|%d|%d", dramaID, hex.EncodeToString(sum[:]), index, quality)
+}
+
+func (c *planCache) get(key string) (player.Plan, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp, ok := c.byKey[key]
+	if !ok || time.Now().After(cp.expireAt) {
+		if ok {
+			delete(c.byKey, key)
+		}
+		return player.Plan{}, false
+	}
+	return cp.plan, true
+}
+
+func (c *planCache) put(key string, plan player.Plan) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.byKey[key] = cachedPlan{plan: plan, expireAt: time.Now().Add(10 * time.Minute)}
+}
+
+// cachedResolver：Resolve 先查缓存、未命中才走核心并把结果入缓存。
+type cachedResolver struct {
+	inner nativePlayerResolver
+	cache *planCache
+}
+
+func (r cachedResolver) Resolve(ctx context.Context, req player.Request) (player.Plan, error) {
+	key := planKey(req.DramaID, req.Chapter, req.Index, req.Quality)
+	if plan, ok := r.cache.get(key); ok {
+		return plan, nil
+	}
+	plan, err := r.inner.Resolve(ctx, req)
+	if err != nil {
+		return player.Plan{}, err
+	}
+	r.cache.put(key, plan)
+	return plan, nil
+}
+
+// warmFromMaps 预解析并入缓存（PreloadEpisode 调用）；返回耗时供日志。
+// 失败不炸——预热本来就是「失败不影响播放」语义，真切集时 Resolve
+// 未命中缓存自然会现解析，只是慢。
+func (c *planCache) warmFromMaps(drama, chapter map[string]any, index, quality int, dramaID string) (time.Duration, error) {
+	start := time.Now()
+	data, err := native.Resolve(drama, chapter, index, quality)
+	if err != nil {
+		return time.Since(start), err
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		return time.Since(start), err
+	}
+	var plan player.Plan
+	if err := json.Unmarshal(body, &plan); err != nil {
+		return time.Since(start), err
+	}
+	if strings.TrimSpace(plan.URL) == "" {
+		return time.Since(start), errors.New("核心未返回可播放地址")
+	}
+	c.put(planKey(dramaID, chapter, index, quality), plan)
+	return time.Since(start), nil
 }
 
 // playerQualityCode 把前端画质档位映射为核心 resolve 的整数码。

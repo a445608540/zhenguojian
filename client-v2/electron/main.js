@@ -30,6 +30,7 @@ const path = require('path')
 const fs = require('fs')
 const os = require('os')
 const { VideoSurface } = require('./videoSurface')
+const { NativeSurface } = require('./nativeSurface')
 
 const SELFTEST = process.argv.includes('--selftest')
 const isWin = process.platform === 'win32'
@@ -213,7 +214,12 @@ let videoSurface = null
 function getSurface() {
   const w = BrowserWindow.getAllWindows()[0]
   if (!w) return null
-  if (!videoSurface) videoSurface = new VideoSurface(w)
+  if (!videoSurface) {
+    // Windows：sidecar 托管的顶层 Win32 视频面（Electron DComp 无法合成外部
+    // 进程 D3D 子窗内容——实机对照实验钉死）；其余平台走 X11 BaseWindow 链。
+    if (process.platform === 'win32') videoSurface = new NativeSurface(w, callSidecar)
+    else videoSurface = new VideoSurface(w)
+  }
   return videoSurface
 }
 
@@ -223,10 +229,11 @@ const EMBED_INTERCEPTS = new Set([
 ])
 
 async function embedIntercept(method, args) {
-  // 自用版默认走 mpv 独立窗口（no-embed 默认 ON）：Windows 实机 4K/125~150%
-  // 缩放下嵌入子窗 BaseWindow isVisible()=0（作者仅 X11 实测过嵌入链），
-  // 画面渲染进不可见窗=「有声无画」。设 ZHENGUO_NO_EMBED=0 可显式回到嵌入模式。
-  const noEmbedRaw = process.env.ZHENGUO_NO_EMBED ?? '1'
+  // 自用版默认走「窗口内嵌入」播放（no-embed 默认 OFF）：画面由 sidecar 托管
+  // 的顶层 Win32 视频面呈现（Electron DComp 合成不了外部进程 D3D 子窗内容，
+  // 实机对照实验钉死，见 nativeSurface.js 头注）。设 ZHENGUO_NO_EMBED=1 可
+  // 显式回 mpv 独立窗口模式；8 秒自动回退兜底链保持不变。
+  const noEmbedRaw = process.env.ZHENGUO_NO_EMBED ?? '0'
   const noEmbed = String(noEmbedRaw).toLowerCase()
   const noEmbedOff = noEmbed === '0' || noEmbed === 'false' || noEmbed === 'off'
   const noEmbedOn = !noEmbedOff
@@ -236,22 +243,25 @@ async function embedIntercept(method, args) {
     if (noEmbedOn || !s) {
       return JSON.stringify({ embedded: false, reason: noEmbedOn ? 'ZHENGUO_NO_EMBED' : 'no-window' })
     }
-    if (!s.ensure()) {
+    if (!(await s.ensure())) {
       return JSON.stringify({ embedded: false, reason: 'video-surface-create-failed' })
     }
-    // XID 交给 sidecar：下一次 mpv spawn 用它做 --wid。
-    try {
-      await callSidecar('__embed_set_wid', [s.xid], 5000)
-    } catch (e) {
-      return JSON.stringify({ embedded: false, reason: 'set-wid-failed: ' + e.message })
+    // XID 已在 ensure 里经 __embed_window_ensure 交给 sidecar（建窗+SetWid
+    // 一气呵成）；非 Windows 的 BaseWindow 链仍走显式 __embed_set_wid。
+    if (!process.platform.startsWith('win')) {
+      try {
+        await callSidecar('__embed_set_wid', [s.xid], 5000)
+      } catch (e) {
+        return JSON.stringify({ embedded: false, reason: 'set-wid-failed: ' + e.message })
+      }
     }
     return JSON.stringify({ embedded: true, host: s.debug() })
   }
 
   if (method === 'PlayerSetBounds') {
     const [x, y, w, h, show] = args
-    if (!s || !s.xid) return JSON.stringify({ ok: false })
-    const ok = s.place(x, y, w, h, !!show)
+    if (!s || !(s.xid || s.hwnd)) return JSON.stringify({ ok: false })
+    const ok = await s.place(x, y, w, h, !!show)
     return JSON.stringify({ ok, host: s.debug() })
   }
 
@@ -262,7 +272,7 @@ async function embedIntercept(method, args) {
   }
 
   if (method === 'PlayerDetach') {
-    if (s) s.hide()
+    if (s) await s.hide()
     return JSON.stringify({ ok: true })
   }
 
@@ -271,7 +281,7 @@ async function embedIntercept(method, args) {
       // 本就独立窗口模式：幂等返回，不杀 mpv、不折腾会话。
       return JSON.stringify({ ok: true, embedded: false })
     }
-    if (s) s.hide()
+    if (s) await s.hide()
     try {
       await callSidecar('__embed_set_wid', [0], 5000)
     } catch {
@@ -298,7 +308,7 @@ async function embedIntercept(method, args) {
     }
     if (!diag) return JSON.stringify({ version: '', revision: '', pid: 0, arrived: 0, logDir: '', logFail: 'sidecar-unavailable' })
     diag.arrived = s ? s.applyCount : 0
-    diag.logFail = s && s.xid ? '' : 'no-surface'
+    diag.logFail = s && (s.xid || s.hwnd) ? '' : 'no-surface'
     return JSON.stringify(diag)
   }
 
@@ -573,7 +583,7 @@ async function runSelfTest(win) {
       }
     }
     add('video_boot', st.running && !st.err, JSON.stringify(st).slice(0, 160))
-    const xid = videoSurface ? videoSurface.xid : 0
+    const xid = videoSurface ? (videoSurface.xid || videoSurface.hwnd) : 0
     let mpvWid = null
     try {
       // 跨平台读 mpv 的 --wid：Linux 用 pgrep；Windows 把 PS 片段写成 .ps1 再

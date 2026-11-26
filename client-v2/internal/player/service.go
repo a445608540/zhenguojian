@@ -383,6 +383,7 @@ func (s *Service) Open(ctx context.Context, req Request) error {
 		return ErrClosed
 	}
 	s.mu.Unlock()
+	s.log("player: Open ep=%d 开始（detail/resolve 链路起点）", req.Index)
 
 	if s.cfg.Resolver == nil {
 		return errors.New("player: 未注入 Resolver，无法解析播放地址")
@@ -390,15 +391,19 @@ func (s *Service) Open(ctx context.Context, req Request) error {
 	// 解析必须有界：核心 resolve 内部对上游 403/限流会做多轮重试（单轮可达分钟级），
 	// 无超时时前端会永远停在「正在打开播放会话…」（用户实锤且控制台无报错）。
 	// 60s 上限后给出可操作的错误文案。
+	resolveStart := time.Now()
 	rctx, rcancel := context.WithTimeout(ctx, openResolveTimeout)
 	plan, err := s.cfg.Resolver.Resolve(rctx, req)
 	rcancel()
 	if err != nil {
 		if rctx.Err() != nil && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			s.log("player: Open ep=%d 解析超时（%v）", req.Index, time.Since(resolveStart))
 			return fmt.Errorf("获取播放地址超时（%d 秒）：上游可能限流或网络不通，可在设置→网络与下载调整代理后重试", int(openResolveTimeout/time.Second))
 		}
+		s.log("player: Open ep=%d 解析失败（%v）: %v", req.Index, time.Since(resolveStart), err)
 		return err
 	}
+	s.log("player: Open ep=%d 解析完成（耗时 %v，url host=%s）", req.Index, time.Since(resolveStart), plan.URL)
 	if plan.URL == "" {
 		return errors.New("player: 解析结果为空地址")
 	}
@@ -450,9 +455,11 @@ func (s *Service) Open(ctx context.Context, req Request) error {
 	}
 
 	if err := s.applySourceLocked(); err != nil {
+		s.log("player: Open ep=%d loadfile 失败: %v", req.Index, err)
 		s.emit("player:error", map[string]string{"message": "起播失败：" + err.Error()})
 		return err
 	}
+	s.log("player: Open ep=%d loadfile 已下发，会话就绪", req.Index)
 	return nil
 }
 
@@ -561,6 +568,7 @@ func (s *Service) Play() error {
 	if s.p == nil {
 		return ErrNotOpen
 	}
+	s.log("player: RPC Play（谁在起播/恢复）")
 	s.wantPaused = false
 	return s.p.Play()
 }
@@ -572,6 +580,7 @@ func (s *Service) Pause() error {
 	if s.p == nil {
 		return ErrNotOpen
 	}
+	s.log("player: RPC Pause（谁在暂停）")
 	s.wantPaused = true
 	return s.p.Pause()
 }
@@ -850,10 +859,23 @@ func (s *Service) applySourceLocked() error {
 			return err
 		}
 	}
-	return s.p.LoadWith(s.plan.URL, s.plan.Headers, s.req.Title, mpv.LoadOptions{
+	if err := s.p.LoadWith(s.plan.URL, s.plan.Headers, s.req.Title, mpv.LoadOptions{
 		DecryptionKey: s.plan.DecryptionKey,
 		Local:         s.plan.Local,
-	})
+	}); err != nil {
+		return err
+	}
+	// keep-open 的坑：mpv 播完时自动 pause（keep-open 语义），loadfile replace
+	// 换新文件会把 pause=true **带进新会话**——表现为「连播切过去了但永远停在
+	// 0:00 不播」（真机复现 + mpv 日志实证：loadfile 后无任何 pause=false 写入）。
+	// 起播意图为「播」时显式解除；wantPaused（恢复暂停意图）路径不受影响
+	// （file-loaded 事件里另行落 Pause）。
+	if !s.wantPaused {
+		if err := s.p.Play(); err != nil {
+			s.log("player: loadfile 后解除暂停失败: %v", err)
+		}
+	}
+	return nil
 }
 
 // spawnLocked 造新 mpv 实例、应用播放意图、启动事件泵。调用方持锁。
@@ -1013,6 +1035,7 @@ func (s *Service) markEndedLocked() {
 	if s.req != nil {
 		ref = EpisodeRef{DramaID: s.req.DramaID, Title: s.req.Title, Index: s.req.Index}
 	}
+	s.log("player: 本集 eof 播完（ep=%d），发 player:ended", ref.Index)
 	s.emit("player:ended", map[string]any{"episode": ref})
 }
 
