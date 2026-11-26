@@ -326,6 +326,16 @@ func (a *App) shutdownSteps() []shutdownStep {
 				return a.playerSvc.Close()
 			},
 		},
+		{
+			name: "video-surface",
+			run: func(context.Context) error {
+				// 顶层视频面窗收尾（WM_CLOSE 投给创建线程的泵）。进程退出本身
+				// 也会带走窗口，但显式销毁避免「sidecar 晚退几秒」期间画面面
+				// 悬在屏幕上（Windows 壳退出时序实测）。
+				mpv.EmbedSurfaceClose()
+				return nil
+			},
+		},
 	}
 }
 
@@ -623,22 +633,7 @@ func (a *App) DanmakuAll(session string, durationSec float64) (string, error) {
 type nativePlayerResolver struct{}
 
 func (nativePlayerResolver) Resolve(_ context.Context, req player.Request) (player.Plan, error) {
-	data, err := native.Resolve(req.Drama, req.Chapter, req.Index, req.Quality)
-	if err != nil {
-		return player.Plan{}, err
-	}
-	body, err := json.Marshal(data)
-	if err != nil {
-		return player.Plan{}, err
-	}
-	var plan player.Plan
-	if err := json.Unmarshal(body, &plan); err != nil {
-		return player.Plan{}, err
-	}
-	if strings.TrimSpace(plan.URL) == "" {
-		return player.Plan{}, errors.New("核心未返回可播放地址")
-	}
-	return plan, nil
+	return planFromCore(req.Drama, req.Chapter, req.Index, req.Quality)
 }
 
 // planCache 解析结果缓存：连播/换集秒开的关键。hongguo 指纹链路单次实测
@@ -648,6 +643,17 @@ func (nativePlayerResolver) Resolve(_ context.Context, req player.Request) (play
 type planCache struct {
 	mu    sync.Mutex
 	byKey map[string]cachedPlan
+	// ── resolve 协调（连播卡死 fix，2026-11-26 夜间插桩实证）──
+	// 核心播放槽语义：sequence 单调、**后到的 resolve 必取消先到者的 ctx**
+	//（nativeBeginPlayback）。EOF 瞬间前端同时触发 PlayerOpen(ep N) 与
+	// PreloadEpisode(ep N+1)，两者 1ms 内先后派发 native.Resolve——预热链路
+	// 一旦后到就把正在解析的本集链路秒杀，连播永远卡死在片尾
+	//（插桩日志实锤：seq=86 在 seq=85 派发后 1ms 到场并 cancel 了它）。
+	// 对策：①Open 侧派发期间预热侧必须等待（openActive/openIdleCh）；
+	// ②同键并发 resolve 合并为一次核心调用（flights，防双击/双事件双发）。
+	flights    map[string]*resolveFlight
+	openActive int
+	openIdleCh chan struct{}
 }
 
 type cachedPlan struct {
@@ -655,7 +661,47 @@ type cachedPlan struct {
 	expireAt time.Time
 }
 
-func newPlanCache() *planCache { return &planCache{byKey: make(map[string]cachedPlan)} }
+// resolveFlight 同键并发 resolve 的合并点：后来者等待先到者的结果。
+type resolveFlight struct {
+	done chan struct{}
+	plan player.Plan
+	err  error
+}
+
+func newPlanCache() *planCache {
+	return &planCache{byKey: make(map[string]cachedPlan),
+		flights: make(map[string]*resolveFlight), openIdleCh: make(chan struct{})}
+}
+
+// beginOpen 登记「Open 侧 resolve 开始」。返回的 release 必须在核心调用
+// 结束后调用（含失败路径）；归零时广播 openIdleCh 唤醒等待中的预热。
+func (c *planCache) beginOpen() (release func()) {
+	c.mu.Lock()
+	c.openActive++
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.openActive--
+		if c.openActive <= 0 && c.openIdleCh != nil {
+			close(c.openIdleCh)
+			c.openIdleCh = make(chan struct{})
+		}
+		c.mu.Unlock()
+	}
+}
+
+// waitOpenIdle 预热侧专用：阻塞直到没有任何 Open 侧 resolve 在飞。
+// 无超时（预热本来就该无限让路）；调用方在拿到执行权后会再查一次缓存，
+// Open 大概率已把结果填好。
+func (c *planCache) waitOpenIdle() {
+	c.mu.Lock()
+	ch, active := c.openIdleCh, c.openActive
+	c.mu.Unlock()
+	if active == 0 {
+		return
+	}
+	<-ch
+}
 
 // planKey 由 dramaID + chapter 稳定 ID + 集号 + 画质构成。chapter["id"] 是
 // 上游的稳定标识（跨请求不变，如 hongguo:<book>:<chapter>）；个别源没有
@@ -689,45 +735,102 @@ func (c *planCache) put(key string, plan player.Plan) {
 }
 
 // cachedResolver：Resolve 先查缓存、未命中才走核心并把结果入缓存。
+// Open 侧语义见 beginOpen/waitOpenIdle（Open 优先闸 + 同键合并）。
 type cachedResolver struct {
-	inner nativePlayerResolver
 	cache *planCache
 }
+
+// resolveShared 同键 resolve 合并执行：先到的派发核心调用，后来者等结果。
+// ctx 用于等待侧的超时（Open 侧 60s 上限语义）；执行侧的 recover 兜底保证
+// flight 一定收尾（panic 也不留死等）。
+func (c *planCache) resolveShared(ctx context.Context, key string, fetch func() (player.Plan, error)) (player.Plan, error) {
+	c.mu.Lock()
+	if f, ok := c.flights[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.plan, f.err
+		case <-ctx.Done():
+			return player.Plan{}, ctx.Err()
+		}
+	}
+	f := &resolveFlight{done: make(chan struct{})}
+	c.flights[key] = f
+	c.mu.Unlock()
+	var plan player.Plan
+	var err error
+	func() {
+		defer func() { if p := recover(); p != nil { err = fmt.Errorf("解析异常: %v", p) } }()
+		plan, err = fetch()
+	}()
+	c.mu.Lock()
+	delete(c.flights, key)
+	c.mu.Unlock()
+	f.plan, f.err = plan, err // 先写结果再广播（等待方醒来即读）
+	close(f.done)
+	return plan, err
+}
+
+// planFromCore 一次核心 resolve 调用 → Plan（nativePlayerResolver 与预热共用）。
+// 测试经 resolvePlanFromCore 变量注入替身。
+func planFromCore(drama, chapter map[string]any, index, quality int) (player.Plan, error) {
+	data, err := native.Resolve(drama, chapter, index, quality)
+	if err != nil {
+		return player.Plan{}, err
+	}
+	body, err := json.Marshal(data)
+	if err != nil {
+		return player.Plan{}, err
+	}
+	var plan player.Plan
+	if err := json.Unmarshal(body, &plan); err != nil {
+		return player.Plan{}, err
+	}
+	if strings.TrimSpace(plan.URL) == "" {
+		return player.Plan{}, errors.New("核心未返回可播放地址")
+	}
+	return plan, nil
+}
+
+// resolvePlanFromCore 可注入替身（单测用；生产恒为 planFromCore）。
+var resolvePlanFromCore = planFromCore
 
 func (r cachedResolver) Resolve(ctx context.Context, req player.Request) (player.Plan, error) {
 	key := planKey(req.DramaID, req.Chapter, req.Index, req.Quality)
 	if plan, ok := r.cache.get(key); ok {
 		return plan, nil
 	}
-	plan, err := r.inner.Resolve(ctx, req)
-	if err != nil {
-		return player.Plan{}, err
-	}
-	r.cache.put(key, plan)
-	return plan, nil
+	release := r.cache.beginOpen() // Open 优先闸：派发期间预热侧等待
+	defer release()
+	return r.cache.resolveShared(ctx, key, func() (player.Plan, error) {
+		return planFromCore(req.Drama, req.Chapter, req.Index, req.Quality)
+	})
 }
 
 // warmFromMaps 预解析并入缓存（PreloadEpisode 调用）；返回耗时供日志。
 // 失败不炸——预热本来就是「失败不影响播放」语义，真切集时 Resolve
 // 未命中缓存自然会现解析，只是慢。
+// fix(2026-11-26)：派发前必须等所有 Open 侧 resolve 出闸（waitOpenIdle），
+// 否则核心的「后来者杀先到者」播放槽语义会让预热链路秒杀正在解析的
+// 本集（插桩实证：EOF 后 1ms 内预热 seq 到场 cancel 了 Open 的 seq）。
+// 等完再查一次缓存：等待期间 Open 很可能已把本键结果填好。
 func (c *planCache) warmFromMaps(drama, chapter map[string]any, index, quality int, dramaID string) (time.Duration, error) {
 	start := time.Now()
-	data, err := native.Resolve(drama, chapter, index, quality)
+	key := planKey(dramaID, chapter, index, quality)
+	if _, ok := c.get(key); ok {
+		return time.Since(start), nil
+	}
+	c.waitOpenIdle()
+	if _, ok := c.get(key); ok {
+		return time.Since(start), nil
+	}
+	plan, err := c.resolveShared(context.Background(), key, func() (player.Plan, error) {
+		return resolvePlanFromCore(drama, chapter, index, quality)
+	})
 	if err != nil {
 		return time.Since(start), err
 	}
-	body, err := json.Marshal(data)
-	if err != nil {
-		return time.Since(start), err
-	}
-	var plan player.Plan
-	if err := json.Unmarshal(body, &plan); err != nil {
-		return time.Since(start), err
-	}
-	if strings.TrimSpace(plan.URL) == "" {
-		return time.Since(start), errors.New("核心未返回可播放地址")
-	}
-	c.put(planKey(dramaID, chapter, index, quality), plan)
+	c.put(key, plan)
 	return time.Since(start), nil
 }
 

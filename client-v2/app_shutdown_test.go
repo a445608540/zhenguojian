@@ -650,7 +650,7 @@ func TestShutdownStepUsesTerminalClose(t *testing.T) {
 
 	{
 		steps := a.shutdownSteps()
-		if len(steps) != 3 {
+		if len(steps) != 4 {
 			t.Fatalf("步骤清单漂了：%+v", steps)
 		}
 	}
@@ -769,17 +769,18 @@ func TestShutdownTrayErrorIsNotSwallowed(t *testing.T) {
 	}
 }
 
-// TestShutdownStepShape 钉住步骤清单：三步、只有 mpv 那一步是终态。
+// TestShutdownStepShape 钉住步骤清单：四步（tray/downloads/mpv/video-surface）、
+// 只有 mpv 那一步是终态。
 // 顺序本身不是语义（并发起跑），但"谁不能放弃"必须是可读的一行。
 func TestShutdownStepShape(t *testing.T) {
 	svc := player.New(player.Config{})
 	defer func() { _ = svc.Close() }() // 只为收掉 New 起的 tick 协程
 	a := newShutdownApp(svc)
 	steps := a.shutdownSteps()
-	if len(steps) != 3 {
-		t.Fatalf("步骤数=%d, want 3：%+v", len(steps), steps)
+	if len(steps) != 4 {
+		t.Fatalf("步骤数=%d, want 4：%+v", len(steps), steps)
 	}
-	wantTerminal := map[string]bool{"tray": false, "downloads": false, "mpv": true}
+	wantTerminal := map[string]bool{"tray": false, "downloads": false, "mpv": true, "video-surface": false}
 	for _, st := range steps {
 		term, ok := wantTerminal[st.name]
 		if !ok {
