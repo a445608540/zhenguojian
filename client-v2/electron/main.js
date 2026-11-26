@@ -268,6 +268,15 @@ async function embedIntercept(method, args) {
     } catch {
       /* 逃生门尽力而为 */
     }
+    // 关键：__embed_set_wid 只影响「下一次」mpv spawn。若此刻已有存活的
+    // mpv 实例（PlayerOpen 复用不重启），wid=0 永远不会生效——表现为点了
+    // 「改用独立窗口」画面仍留在不可见的嵌入子窗（4K/125% 缩放黑屏）。
+    // 先关掉现存播放器，下一次 PlayerOpen 才会以 wid=0 独立窗口重新拉起。
+    try {
+      await callSidecar('PlayerClosePlayer', [], 5000)
+    } catch {
+      /* 无存活实例时忽略 */
+    }
     return JSON.stringify({ ok: true, embedded: false })
   }
 
