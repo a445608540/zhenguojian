@@ -731,6 +731,16 @@ func (p *Player) processWatch(proc Process) {
 	if p.closed() {
 		return
 	}
+	// 实测（2026-11-26 Windows 4K 实机）：该构建的 mpv 用户关窗/quit 退出时
+	// 不向 IPC 发 shutdown 事件（只回命令应答就断管），eventPump 依赖
+	// shutdown 事件的 ErrGracefulShutdown 判定永远追不上 → 用户关窗被当成
+	// 崩溃自动重建 = 「关了又开」。退出码兜底分类：0=体面退出（用户关窗/
+	// quit），非 0=崩溃走重建。退出码与 IPC 断开的竞态由 service 侧延迟裁决。
+	if err == nil {
+		p.alive.Store(false)
+		p.publish(Event{Kind: EventExit, Err: ErrGracefulShutdown})
+		return
+	}
 	why := err
 	if tail := proc.ErrTail(); tail != "" {
 		// 组装 v1 _why_died 语义的人话：stderr 尾部比退出码有用

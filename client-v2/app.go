@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -52,12 +53,25 @@ func NewApp() *App {
 	}
 	a := &App{}
 	dataDir, _ := native.DataDir()
+	// 播放器日志落 DataDir/logs/player.log：体面退出/自动重建/断线这些
+	// 「有声无画/关窗重开」类问题的关键证据链（mpv.log 之外的 Go 侧视角）。
+	var playerLogger *log.Logger
+	if dataDir != "" {
+		if logDir := filepath.Join(dataDir, "logs"); logDir != "" {
+			_ = os.MkdirAll(logDir, 0o755)
+			if f, err := os.OpenFile(filepath.Join(logDir, "player.log"),
+				os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				playerLogger = log.New(f, "", log.LstdFlags|log.Lmicroseconds)
+			}
+		}
+	}
 	a.playerSvc = player.New(player.Config{
 		AppRoot: appRoot,
 		DataDir: dataDir,
 		// 自用版默认开硬件解码（--hwdec=auto-safe）：4K/高缩放实机软解 CPU
 		// 压力大，硬解更流畅；不支持的流 mpv 自动回退软解（auto-safe 语义）。
 		HWDec: true,
+		Logger: playerLogger,
 		// 播放计划解析走核心 resolve 动作（同 v1 编排：drama/chapter 原样对象 + 1 起始集号）。
 		Resolver: nativePlayerResolver{},
 		// 弹幕抓取适配：本壳唯一允许 import native 的注入点（service 包不依赖 native）。

@@ -223,9 +223,14 @@ const EMBED_INTERCEPTS = new Set([
 ])
 
 async function embedIntercept(method, args) {
-  const noEmbed = String(process.env.ZHENGUO_NO_EMBED || '').toLowerCase()
-  const noEmbedOn = noEmbed === '1' || noEmbed === 'true' || noEmbed === 'yes'
-  const s = getSurface()
+  // 自用版默认走 mpv 独立窗口（no-embed 默认 ON）：Windows 实机 4K/125~150%
+  // 缩放下嵌入子窗 BaseWindow isVisible()=0（作者仅 X11 实测过嵌入链），
+  // 画面渲染进不可见窗=「有声无画」。设 ZHENGUO_NO_EMBED=0 可显式回到嵌入模式。
+  const noEmbedRaw = process.env.ZHENGUO_NO_EMBED ?? '1'
+  const noEmbed = String(noEmbedRaw).toLowerCase()
+  const noEmbedOff = noEmbed === '0' || noEmbed === 'false' || noEmbed === 'off'
+  const noEmbedOn = !noEmbedOff
+  const s = noEmbedOn ? null : getSurface()
 
   if (method === 'PlayerAttach') {
     if (noEmbedOn || !s) {
@@ -262,6 +267,10 @@ async function embedIntercept(method, args) {
   }
 
   if (method === 'PlayerForceWindow') {
+    if (noEmbedOn) {
+      // 本就独立窗口模式：幂等返回，不杀 mpv、不折腾会话。
+      return JSON.stringify({ ok: true, embedded: false })
+    }
     if (s) s.hide()
     try {
       await callSidecar('__embed_set_wid', [0], 5000)

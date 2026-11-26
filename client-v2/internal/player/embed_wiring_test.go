@@ -82,7 +82,8 @@ func TestSetWidFlowsIntoNextSpawnAndSurvivesRebuild(t *testing.T) {
 	const embedWid = uintptr(0xdeadbeef)
 	svc.SetWid(embedWid)
 	rec.nth(0).push(mpv.Event{Kind: mpv.EventDisconnected})
-	waitFor(t, time.Second, func() bool { return len(rec.wids()) == 2 }, "断线重建 spawn")
+	// v2-fix：Disconnected 进 1.5s 退出码裁决窗口后才重建
+	waitFor(t, 3*time.Second, func() bool { return len(rec.wids()) == 2 }, "断线重建 spawn")
 	if w := rec.wids()[1]; w != embedWid {
 		t.Fatalf("重建 spawn Wid=%x，期望 %x（内嵌句柄延续）", w, embedWid)
 	}

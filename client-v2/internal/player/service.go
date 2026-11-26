@@ -248,11 +248,12 @@ type Service struct {
 	sidecarCount int64
 
 	// 事件泵杂项
-	lastPosMs       int64 // 上一次 tick 位置（跳变检测）
-	pendingResumeMs int64 // 重建后等新 file-loaded 再续播（v1 resume 时机）
-	rebuilds        int   // 本集已自动重建次数（Open/成功加载后清零）
-	endedFired      bool  // 本集 player:ended 是否已发（end-file 与 eof-reached 双通道去重）
-	durMs           int64 // 权威时长：plan 给出或 mpv duration 属性（取先到的有效值）
+	lastPosMs         int64 // 上一次 tick 位置（跳变检测）
+	pendingResumeMs   int64 // 重建后等新 file-loaded 再续播（v1 resume 时机）
+	rebuilds          int   // 本集已自动重建次数（Open/成功加载后清零）
+	endedFired        bool  // 本集 player:ended 是否已发（end-file 与 eof-reached 双通道去重）
+	disconnectedGrace bool  // IPC 断开后的 1.5s 裁决窗口内（等退出码分类，见 handleEventLocked）
+	durMs             int64 // 权威时长：plan 给出或 mpv duration 属性（取先到的有效值）
 
 	// danmaku:stats 去重缓存
 	lastNote  string
@@ -939,13 +940,50 @@ func (s *Service) handleEventLocked(ev mpv.Event) {
 			// keep-open 下 end-file 不一定发，属性兜底
 			s.markEndedLocked()
 		}
-	case mpv.EventDisconnected, mpv.EventExit:
+	case mpv.EventDisconnected:
 		if s.quitting || s.closed {
 			return
 		}
-		// 用户从 mpv 窗口点关闭：mpv 先发 shutdown 事件再退出。这不是崩溃，
-		// 不能重建——重建等于"把用户刚关掉的窗又开起来"（真机反馈的第一条）。
-		// 报 player:stopped，让界面回到"可再播"而不是"播放失败"。
+		// IPC 断开（EOF）与进程退出事件存在竞态：进程 Watch 的 EventExit
+		// （带退出码分类）几乎同时到达。立即重建会把「用户关窗」误判成崩溃
+		// （关了又开的实机根因）。延迟 1.5s 裁决：期间 Exit 到达就按退出码
+		// 分类；超时仍无退出事件才按断线重建（旧语义兜底）。
+		if s.disconnectedGrace {
+			return // 已在裁决窗口内，忽略重复断开
+		}
+		s.disconnectedGrace = true
+		posMs := msOf(ev.State.Position)
+		if posMs < s.lastPosMs {
+			posMs = s.lastPosMs
+		}
+		s.log("player: mpv 事件通道断开，1.5s 内等退出码分类（体面退出/崩溃）")
+		go func(pos int64) {
+			t := time.NewTimer(1500 * time.Millisecond)
+			defer t.Stop()
+			select {
+			case <-t.C:
+			case <-s.ctx.Done():
+				return
+			}
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if !s.disconnectedGrace || s.closed || s.quitting || s.p == nil {
+				return // Exit 事件已裁决 / 实例已更换 / 正在退出
+			}
+			s.disconnectedGrace = false
+			s.log("player: 1.5s 内未等到退出事件，按断线自动重建（第 %d/%d 次）", s.rebuilds+1, s.cfg.MaxRebuilds)
+			s.rebuildLocked(pos, "播放器与 mpv 断开")
+		}(posMs)
+
+	case mpv.EventExit:
+		s.disconnectedGrace = false
+		if s.quitting || s.closed {
+			return
+		}
+		// 用户从 mpv 窗口点关闭：mpv 先发 shutdown 事件再退出（部分构建不发，
+		// 由 player.go processWatch 的退出码 0 分类兜底）。这不是崩溃，
+		// 不能重建——重建等于"把用户刚关掉的窗又开起来"。报 player:stopped，
+		// 让界面回到"可再播"而不是"播放失败"。
 		if errors.Is(ev.Err, mpv.ErrGracefulShutdown) {
 			s.log("player: mpv 体面退出（用户关窗或 quit），不重建")
 			s.stopSessionLocked()
@@ -982,6 +1020,7 @@ func (s *Service) markEndedLocked() {
 // 记住续播点等新 file-loaded 再 seek（v1 resume 时机）。
 func (s *Service) rebuildLocked(posMs int64, why string) {
 	s.rebuilds++
+	s.disconnectedGrace = false
 	old := s.p
 	s.p = nil
 	if s.pumpStop != nil {
