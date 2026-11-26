@@ -55,6 +55,9 @@ func NewApp() *App {
 	a.playerSvc = player.New(player.Config{
 		AppRoot: appRoot,
 		DataDir: dataDir,
+		// 自用版默认开硬件解码（--hwdec=auto-safe）：4K/高缩放实机软解 CPU
+		// 压力大，硬解更流畅；不支持的流 mpv 自动回退软解（auto-safe 语义）。
+		HWDec: true,
 		// 播放计划解析走核心 resolve 动作（同 v1 编排：drama/chapter 原样对象 + 1 起始集号）。
 		Resolver: nativePlayerResolver{},
 		// 弹幕抓取适配：本壳唯一允许 import native 的注入点（service 包不依赖 native）。
