@@ -239,6 +239,22 @@ async function embedIntercept(method, args) {
   const noEmbedOn = !noEmbedOff
   const s = noEmbedOn ? null : getSurface()
 
+  if (method === 'PlayerOpen' || method === 'PlayerOpenLocal') {
+    // fix.11：mpv spawn 的 --wid 取决于 sidecar 是否已收 SetWid。attach 理论上
+    // 先于 boot（PlayerView），但 ensure 是 RPC——启动期 sidecar 忙（指纹预热/
+    // 封面拉取风暴）会瞬时失败，mpv 就以无 wid spawn 且 loadfile 复用永不
+    // respawn → 这一集永远独立窗（2.1.2 安装版实锤）。Open 派发前补一次
+    // ensure（幂等、已有 hwnd 时零开销），把竞态在源头钉死。
+    if (!noEmbedOn && s && !(s.xid || s.hwnd)) {
+      try {
+        await s.ensure()
+      } catch (e) {
+        console.error('[embed] PlayerOpen 前 ensure 失败:', e && e.message)
+      }
+    }
+    return callSidecar(method, args)
+  }
+
   if (method === 'PlayerAttach') {
     if (noEmbedOn || !s) {
       return JSON.stringify({ embedded: false, reason: noEmbedOn ? 'ZHENGUO_NO_EMBED' : 'no-window' })

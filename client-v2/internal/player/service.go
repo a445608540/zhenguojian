@@ -338,12 +338,34 @@ func (s *Service) mpvLogPath() string {
 }
 
 // SetWid 切换 mpv --wid 宿主句柄（内嵌接线 PlayerAttach 在进播放页、
-// Open 之前调用）。只影响下一次 spawn：现存实例保持当前窗口语义；
-// 0 = 独立顶层窗（ZHENGUO_NO_EMBED 回退路径）。
+// Open 之前调用）。除影响下一次 spawn 外，还对**存活实例实时下发**
+// wid 属性（fix.11）：attach 晚到/ensure 瞬时失败时，mpv 已以独立窗在跑，
+// 只改 cfg 的话这一集永远进不了视频面（2.1.2 安装版实测卡死此态）。
+// 0 = 独立顶层窗（ZHENGUO_NO_EMBED 回退路径；force-window 先 Close 再置 0，
+// 不走实时下发）。
 func (s *Service) SetWid(wid uintptr) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	prev := s.wid
 	s.wid = wid
+	p := s.p
+	s.mu.Unlock()
+	if p == nil || !p.Alive() || prev == wid {
+		return
+	}
+	// 实时迁移窗口语义：mpv 收到 wid 属性变更会重建 vo（独立窗→宿主面）。
+	// 用窄接口断言（*mpv.Player 满足、测试桩不满足），不动 MpvPlayer 接口。
+	type widSetter interface{ SetProperty(name string, value any) error }
+	ws, ok := p.(widSetter)
+	if !ok {
+		return
+	}
+	go func() {
+		if err := ws.SetProperty("wid", int(wid)); err != nil {
+			s.log("player: 实时下发 wid=%d 失败（%v）；下一次 spawn 生效", wid, err)
+		} else {
+			s.log("player: 实时下发 wid=%d 到存活 mpv（attach 晚到自愈）", wid)
+		}
+	}()
 }
 
 // EmbedWid 读当前 mpv --wid 宿主句柄（P3 协议 __embed_get_wid 用：Electron 壳

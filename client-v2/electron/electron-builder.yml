@@ -26,6 +26,7 @@ files:
   - main.js
   - preload.js
   - videoSurface.js
+  - nativeSurface.js
   - package.json
 # 共享资源：前端 dist + runtime（mpv/ffmpeg）。staging/runtime 由 build 脚本
 # 按平台填好（Linux=系统 mpv/ffmpeg，Windows=CI 下载的 mpv.exe/ffmpeg.exe）。
