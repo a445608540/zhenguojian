@@ -5,9 +5,12 @@ package main
 
 import (
 	"context"
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
@@ -25,6 +28,8 @@ import (
 
 type App struct {
 	ctx context.Context
+	// 播放计划缓存（连播秒开）：Resolver 与 PreloadEpisode 共享。
+	planCache *planCache
 	// V2-3b：播放服务（懒 spawn mpv；生命周期钩子 + 绑定方法均委托它）。
 	playerSvc *player.Service
 	// V2-3：下载与合并服务（轮询事件 + 合并队列；绑定见 bindings_download.go）。
@@ -50,13 +55,29 @@ func NewApp() *App {
 	if exe, err := os.Executable(); err == nil {
 		appRoot = filepath.Dir(exe)
 	}
-	a := &App{}
+	a := &App{planCache: newPlanCache()}
 	dataDir, _ := native.DataDir()
+	// 播放器日志落 DataDir/logs/player.log：体面退出/自动重建/断线这些
+	// 「有声无画/关窗重开」类问题的关键证据链（mpv.log 之外的 Go 侧视角）。
+	var playerLogger *log.Logger
+	if dataDir != "" {
+		if logDir := filepath.Join(dataDir, "logs"); logDir != "" {
+			_ = os.MkdirAll(logDir, 0o755)
+			if f, err := os.OpenFile(filepath.Join(logDir, "player.log"),
+				os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644); err == nil {
+				playerLogger = log.New(f, "", log.LstdFlags|log.Lmicroseconds)
+			}
+		}
+	}
 	a.playerSvc = player.New(player.Config{
 		AppRoot: appRoot,
 		DataDir: dataDir,
+		// 自用版默认开硬件解码（--hwdec=auto-safe）：4K/高缩放实机软解 CPU
+		// 压力大，硬解更流畅；不支持的流 mpv 自动回退软解（auto-safe 语义）。
+		HWDec: true,
+		Logger: playerLogger,
 		// 播放计划解析走核心 resolve 动作（同 v1 编排：drama/chapter 原样对象 + 1 起始集号）。
-		Resolver: nativePlayerResolver{},
+		Resolver: cachedResolver{cache: a.planCache},
 		// 弹幕抓取适配：本壳唯一允许 import native 的注入点（service 包不依赖 native）。
 		DanmakuSource: player.NewDanmakuSource(native.DanmakuWindow),
 		Emit: func(event string, payload any) {
@@ -303,6 +324,16 @@ func (a *App) shutdownSteps() []shutdownStep {
 				// 那是换集/关播放窗的语义，"never freezes the window"），
 				// 退出时进程跟着没，那个 goroutine 也就没了 = 孤儿 mpv。
 				return a.playerSvc.Close()
+			},
+		},
+		{
+			name: "video-surface",
+			run: func(context.Context) error {
+				// 顶层视频面窗收尾（WM_CLOSE 投给创建线程的泵）。进程退出本身
+				// 也会带走窗口，但显式销毁避免「sidecar 晚退几秒」期间画面面
+				// 悬在屏幕上（Windows 壳退出时序实测）。
+				mpv.EmbedSurfaceClose()
+				return nil
 			},
 		},
 	}
@@ -602,7 +633,148 @@ func (a *App) DanmakuAll(session string, durationSec float64) (string, error) {
 type nativePlayerResolver struct{}
 
 func (nativePlayerResolver) Resolve(_ context.Context, req player.Request) (player.Plan, error) {
-	data, err := native.Resolve(req.Drama, req.Chapter, req.Index, req.Quality)
+	return planFromCore(req.Drama, req.Chapter, req.Index, req.Quality)
+}
+
+// planCache 解析结果缓存：连播/换集秒开的关键。hongguo 指纹链路单次实测
+// 15s~60s+（超时 60s 上限），v1 的 preload 只预热上游、URL 从不复用，
+// 切一集就要重跑全链——用户实锤「连播半天切不过去」。缓存 TTL 10 分钟：
+// loopback 代理 URL 会话内稳定，上游令牌过期留足余量；换画质自动失效（key 含画质）。
+type planCache struct {
+	mu    sync.Mutex
+	byKey map[string]cachedPlan
+	// ── resolve 协调（连播卡死 fix，2026-11-26 夜间插桩实证）──
+	// 核心播放槽语义：sequence 单调、**后到的 resolve 必取消先到者的 ctx**
+	//（nativeBeginPlayback）。EOF 瞬间前端同时触发 PlayerOpen(ep N) 与
+	// PreloadEpisode(ep N+1)，两者 1ms 内先后派发 native.Resolve——预热链路
+	// 一旦后到就把正在解析的本集链路秒杀，连播永远卡死在片尾
+	//（插桩日志实锤：seq=86 在 seq=85 派发后 1ms 到场并 cancel 了它）。
+	// 对策：①Open 侧派发期间预热侧必须等待（openActive/openIdleCh）；
+	// ②同键并发 resolve 合并为一次核心调用（flights，防双击/双事件双发）。
+	flights    map[string]*resolveFlight
+	openActive int
+	openIdleCh chan struct{}
+}
+
+type cachedPlan struct {
+	plan     player.Plan
+	expireAt time.Time
+}
+
+// resolveFlight 同键并发 resolve 的合并点：后来者等待先到者的结果。
+type resolveFlight struct {
+	done chan struct{}
+	plan player.Plan
+	err  error
+}
+
+func newPlanCache() *planCache {
+	return &planCache{byKey: make(map[string]cachedPlan),
+		flights: make(map[string]*resolveFlight), openIdleCh: make(chan struct{})}
+}
+
+// beginOpen 登记「Open 侧 resolve 开始」。返回的 release 必须在核心调用
+// 结束后调用（含失败路径）；归零时广播 openIdleCh 唤醒等待中的预热。
+func (c *planCache) beginOpen() (release func()) {
+	c.mu.Lock()
+	c.openActive++
+	c.mu.Unlock()
+	return func() {
+		c.mu.Lock()
+		c.openActive--
+		if c.openActive <= 0 && c.openIdleCh != nil {
+			close(c.openIdleCh)
+			c.openIdleCh = make(chan struct{})
+		}
+		c.mu.Unlock()
+	}
+}
+
+// waitOpenIdle 预热侧专用：阻塞直到没有任何 Open 侧 resolve 在飞。
+// 无超时（预热本来就该无限让路）；调用方在拿到执行权后会再查一次缓存，
+// Open 大概率已把结果填好。
+func (c *planCache) waitOpenIdle() {
+	c.mu.Lock()
+	ch, active := c.openIdleCh, c.openActive
+	c.mu.Unlock()
+	if active == 0 {
+		return
+	}
+	<-ch
+}
+
+// planKey 由 dramaID + chapter 稳定 ID + 集号 + 画质构成。chapter["id"] 是
+// 上游的稳定标识（跨请求不变，如 hongguo:<book>:<chapter>）；个别源没有
+// id 才退化为整对象哈希（两次 API 取回的对象可能带易变字段，哈希易错位）。
+func planKey(dramaID string, chapter map[string]any, index, quality int) string {
+	if id, _ := chapter["id"].(string); id != "" {
+		return fmt.Sprintf("%s|%s|%d|%d", dramaID, id, index, quality)
+	}
+	ch, _ := json.Marshal(chapter)
+	sum := sha1.Sum(ch)
+	return fmt.Sprintf("%s|%s|%d|%d", dramaID, hex.EncodeToString(sum[:]), index, quality)
+}
+
+func (c *planCache) get(key string) (player.Plan, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp, ok := c.byKey[key]
+	if !ok || time.Now().After(cp.expireAt) {
+		if ok {
+			delete(c.byKey, key)
+		}
+		return player.Plan{}, false
+	}
+	return cp.plan, true
+}
+
+func (c *planCache) put(key string, plan player.Plan) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.byKey[key] = cachedPlan{plan: plan, expireAt: time.Now().Add(10 * time.Minute)}
+}
+
+// cachedResolver：Resolve 先查缓存、未命中才走核心并把结果入缓存。
+// Open 侧语义见 beginOpen/waitOpenIdle（Open 优先闸 + 同键合并）。
+type cachedResolver struct {
+	cache *planCache
+}
+
+// resolveShared 同键 resolve 合并执行：先到的派发核心调用，后来者等结果。
+// ctx 用于等待侧的超时（Open 侧 60s 上限语义）；执行侧的 recover 兜底保证
+// flight 一定收尾（panic 也不留死等）。
+func (c *planCache) resolveShared(ctx context.Context, key string, fetch func() (player.Plan, error)) (player.Plan, error) {
+	c.mu.Lock()
+	if f, ok := c.flights[key]; ok {
+		c.mu.Unlock()
+		select {
+		case <-f.done:
+			return f.plan, f.err
+		case <-ctx.Done():
+			return player.Plan{}, ctx.Err()
+		}
+	}
+	f := &resolveFlight{done: make(chan struct{})}
+	c.flights[key] = f
+	c.mu.Unlock()
+	var plan player.Plan
+	var err error
+	func() {
+		defer func() { if p := recover(); p != nil { err = fmt.Errorf("解析异常: %v", p) } }()
+		plan, err = fetch()
+	}()
+	c.mu.Lock()
+	delete(c.flights, key)
+	c.mu.Unlock()
+	f.plan, f.err = plan, err // 先写结果再广播（等待方醒来即读）
+	close(f.done)
+	return plan, err
+}
+
+// planFromCore 一次核心 resolve 调用 → Plan（nativePlayerResolver 与预热共用）。
+// 测试经 resolvePlanFromCore 变量注入替身。
+func planFromCore(drama, chapter map[string]any, index, quality int) (player.Plan, error) {
+	data, err := native.Resolve(drama, chapter, index, quality)
 	if err != nil {
 		return player.Plan{}, err
 	}
@@ -618,6 +790,48 @@ func (nativePlayerResolver) Resolve(_ context.Context, req player.Request) (play
 		return player.Plan{}, errors.New("核心未返回可播放地址")
 	}
 	return plan, nil
+}
+
+// resolvePlanFromCore 可注入替身（单测用；生产恒为 planFromCore）。
+var resolvePlanFromCore = planFromCore
+
+func (r cachedResolver) Resolve(ctx context.Context, req player.Request) (player.Plan, error) {
+	key := planKey(req.DramaID, req.Chapter, req.Index, req.Quality)
+	if plan, ok := r.cache.get(key); ok {
+		return plan, nil
+	}
+	release := r.cache.beginOpen() // Open 优先闸：派发期间预热侧等待
+	defer release()
+	return r.cache.resolveShared(ctx, key, func() (player.Plan, error) {
+		return planFromCore(req.Drama, req.Chapter, req.Index, req.Quality)
+	})
+}
+
+// warmFromMaps 预解析并入缓存（PreloadEpisode 调用）；返回耗时供日志。
+// 失败不炸——预热本来就是「失败不影响播放」语义，真切集时 Resolve
+// 未命中缓存自然会现解析，只是慢。
+// fix(2026-11-26)：派发前必须等所有 Open 侧 resolve 出闸（waitOpenIdle），
+// 否则核心的「后来者杀先到者」播放槽语义会让预热链路秒杀正在解析的
+// 本集（插桩实证：EOF 后 1ms 内预热 seq 到场 cancel 了 Open 的 seq）。
+// 等完再查一次缓存：等待期间 Open 很可能已把本键结果填好。
+func (c *planCache) warmFromMaps(drama, chapter map[string]any, index, quality int, dramaID string) (time.Duration, error) {
+	start := time.Now()
+	key := planKey(dramaID, chapter, index, quality)
+	if _, ok := c.get(key); ok {
+		return time.Since(start), nil
+	}
+	c.waitOpenIdle()
+	if _, ok := c.get(key); ok {
+		return time.Since(start), nil
+	}
+	plan, err := c.resolveShared(context.Background(), key, func() (player.Plan, error) {
+		return resolvePlanFromCore(drama, chapter, index, quality)
+	})
+	if err != nil {
+		return time.Since(start), err
+	}
+	c.put(key, plan)
+	return time.Since(start), nil
 }
 
 // playerQualityCode 把前端画质档位映射为核心 resolve 的整数码。

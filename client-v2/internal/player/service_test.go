@@ -402,7 +402,8 @@ func TestDisconnectRebuildResumesAfterFileLoaded(t *testing.T) {
 	}
 	f0.push(mpv.Event{Kind: mpv.EventDisconnected, Err: errors.New("boom")})
 
-	waitFor(t, time.Second, func() bool { return len(h.l.all()) == 2 }, "自动重建出新实例")
+	// v2-fix：Disconnected 进 1.5s 退出码裁决窗口后才重建（防「关窗误判崩溃」）
+	waitFor(t, 3*time.Second, func() bool { return len(h.l.all()) == 2 }, "自动重建出新实例")
 	f1 := h.l.nth(1)
 	waitFor(t, time.Second, func() bool { return f1.hasCall("loadfile") }, "新实例装载同一源")
 
@@ -453,6 +454,35 @@ func TestGracefulShutdownDoesNotRebuild(t *testing.T) {
 	}
 }
 
+// 实机形状（2026-11-26 Windows 4K）：关窗时 mpv 不发 shutdown 事件，IPC 直接
+// EOF（EventDisconnected 先到），随后 processWatch 用退出码 0 发
+// ErrGracefulShutdown。EOF 不得立刻重建——1.5s 裁决窗口内等到的体面退出
+// 必须赢，否则用户关掉的窗又被弹开（真机反馈第一条）。
+func TestDisconnectedEofThenGracefulExitDoesNotRebuild(t *testing.T) {
+	h := newHarness(t, nil)
+	if err := h.svc.Open(context.Background(), openReq(1)); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	f0 := h.l.nth(0)
+	f0.setLoaded(30.0, 120.0)
+	// 真机顺序：先 EOF 断开，几毫秒后进程退出（退出码 0 → ErrGracefulShutdown）
+	f0.push(mpv.Event{Kind: mpv.EventDisconnected, Err: errors.New("mpv: 事件通道断开: EOF")})
+	time.Sleep(50 * time.Millisecond)
+	f0.push(mpv.Event{Kind: mpv.EventExit, Err: mpv.ErrGracefulShutdown})
+
+	h.em.waitEvent(t, "player:stopped", 3*time.Second, nil)
+	// 裁决窗口 1.5s + 余量：窗口过完也不得重建
+	time.Sleep(2 * time.Second)
+	if n := len(h.l.all()); n != 1 {
+		t.Fatalf("EOF 后等到体面退出不该重建，起了 %d 个实例（关窗重开 bug 复现）", n)
+	}
+	for _, ev := range h.em.collect() {
+		if ev.Name == "player:error" {
+			t.Fatalf("体面退出不该发 player:error：%+v", ev)
+		}
+	}
+}
+
 func TestStopIsNotTerminalAndReopens(t *testing.T) {
 	h := newHarness(t, nil)
 	if err := h.svc.Open(context.Background(), openReq(1)); err != nil {
@@ -472,7 +502,8 @@ func TestStopIsNotTerminalAndReopens(t *testing.T) {
 	}
 	// Stop 留下的 quitting 必须被下一次 Open 清掉，否则本集真崩了也不会重建
 	h.l.nth(1).push(mpv.Event{Kind: mpv.EventDisconnected, Err: errors.New("boom")})
-	waitFor(t, time.Second, func() bool { return len(h.l.all()) == 3 },
+	// v2-fix：Disconnected 走 1.5s 裁决窗口后重建
+	waitFor(t, 3*time.Second, func() bool { return len(h.l.all()) == 3 },
 		"Open 应复位 quitting：崩溃仍需自动重建")
 }
 
@@ -515,7 +546,8 @@ func TestRebuildStormCap(t *testing.T) {
 		t.Fatalf("Open ep2: %v", err)
 	}
 	h.l.nth(2).push(mpv.Event{Kind: mpv.EventDisconnected})
-	waitFor(t, time.Second, func() bool { return len(h.l.all()) == 4 }, "换集后计数复位可再重建")
+	// v2-fix：Disconnected 走 1.5s 裁决窗口后重建
+	waitFor(t, 3*time.Second, func() bool { return len(h.l.all()) == 4 }, "换集后计数复位可再重建")
 }
 
 func TestDanmakuToggleOffOn(t *testing.T) {

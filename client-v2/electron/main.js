@@ -30,6 +30,7 @@ const path = require('path')
 const fs = require('fs')
 const os = require('os')
 const { VideoSurface } = require('./videoSurface')
+const { NativeSurface } = require('./nativeSurface')
 
 const SELFTEST = process.argv.includes('--selftest')
 const isWin = process.platform === 'win32'
@@ -213,7 +214,12 @@ let videoSurface = null
 function getSurface() {
   const w = BrowserWindow.getAllWindows()[0]
   if (!w) return null
-  if (!videoSurface) videoSurface = new VideoSurface(w)
+  if (!videoSurface) {
+    // Windows：sidecar 托管的顶层 Win32 视频面（Electron DComp 无法合成外部
+    // 进程 D3D 子窗内容——实机对照实验钉死）；其余平台走 X11 BaseWindow 链。
+    if (process.platform === 'win32') videoSurface = new NativeSurface(w, callSidecar)
+    else videoSurface = new VideoSurface(w)
+  }
   return videoSurface
 }
 
@@ -223,30 +229,55 @@ const EMBED_INTERCEPTS = new Set([
 ])
 
 async function embedIntercept(method, args) {
-  const noEmbed = String(process.env.ZHENGUO_NO_EMBED || '').toLowerCase()
-  const noEmbedOn = noEmbed === '1' || noEmbed === 'true' || noEmbed === 'yes'
-  const s = getSurface()
+  // 自用版默认走「窗口内嵌入」播放（no-embed 默认 OFF）：画面由 sidecar 托管
+  // 的顶层 Win32 视频面呈现（Electron DComp 合成不了外部进程 D3D 子窗内容，
+  // 实机对照实验钉死，见 nativeSurface.js 头注）。设 ZHENGUO_NO_EMBED=1 可
+  // 显式回 mpv 独立窗口模式；8 秒自动回退兜底链保持不变。
+  const noEmbedRaw = process.env.ZHENGUO_NO_EMBED ?? '0'
+  const noEmbed = String(noEmbedRaw).toLowerCase()
+  const noEmbedOff = noEmbed === '0' || noEmbed === 'false' || noEmbed === 'off'
+  const noEmbedOn = !noEmbedOff
+  const s = noEmbedOn ? null : getSurface()
+
+  if (method === 'PlayerOpen' || method === 'PlayerOpenLocal') {
+    // fix.11：mpv spawn 的 --wid 取决于 sidecar 是否已收 SetWid。attach 理论上
+    // 先于 boot（PlayerView），但 ensure 是 RPC——启动期 sidecar 忙（指纹预热/
+    // 封面拉取风暴）会瞬时失败，mpv 就以无 wid spawn 且 loadfile 复用永不
+    // respawn → 这一集永远独立窗（2.1.2 安装版实锤）。Open 派发前补一次
+    // ensure（幂等、已有 hwnd 时零开销），把竞态在源头钉死。
+    if (!noEmbedOn && s && !(s.xid || s.hwnd)) {
+      try {
+        await s.ensure()
+      } catch (e) {
+        console.error('[embed] PlayerOpen 前 ensure 失败:', e && e.message)
+      }
+    }
+    return callSidecar(method, args)
+  }
 
   if (method === 'PlayerAttach') {
     if (noEmbedOn || !s) {
       return JSON.stringify({ embedded: false, reason: noEmbedOn ? 'ZHENGUO_NO_EMBED' : 'no-window' })
     }
-    if (!s.ensure()) {
+    if (!(await s.ensure())) {
       return JSON.stringify({ embedded: false, reason: 'video-surface-create-failed' })
     }
-    // XID 交给 sidecar：下一次 mpv spawn 用它做 --wid。
-    try {
-      await callSidecar('__embed_set_wid', [s.xid], 5000)
-    } catch (e) {
-      return JSON.stringify({ embedded: false, reason: 'set-wid-failed: ' + e.message })
+    // XID 已在 ensure 里经 __embed_window_ensure 交给 sidecar（建窗+SetWid
+    // 一气呵成）；非 Windows 的 BaseWindow 链仍走显式 __embed_set_wid。
+    if (!process.platform.startsWith('win')) {
+      try {
+        await callSidecar('__embed_set_wid', [s.xid], 5000)
+      } catch (e) {
+        return JSON.stringify({ embedded: false, reason: 'set-wid-failed: ' + e.message })
+      }
     }
     return JSON.stringify({ embedded: true, host: s.debug() })
   }
 
   if (method === 'PlayerSetBounds') {
     const [x, y, w, h, show] = args
-    if (!s || !s.xid) return JSON.stringify({ ok: false })
-    const ok = s.place(x, y, w, h, !!show)
+    if (!s || !(s.xid || s.hwnd)) return JSON.stringify({ ok: false })
+    const ok = await s.place(x, y, w, h, !!show)
     return JSON.stringify({ ok, host: s.debug() })
   }
 
@@ -257,16 +288,29 @@ async function embedIntercept(method, args) {
   }
 
   if (method === 'PlayerDetach') {
-    if (s) s.hide()
+    if (s) await s.hide()
     return JSON.stringify({ ok: true })
   }
 
   if (method === 'PlayerForceWindow') {
-    if (s) s.hide()
+    if (noEmbedOn) {
+      // 本就独立窗口模式：幂等返回，不杀 mpv、不折腾会话。
+      return JSON.stringify({ ok: true, embedded: false })
+    }
+    if (s) await s.hide()
     try {
       await callSidecar('__embed_set_wid', [0], 5000)
     } catch {
       /* 逃生门尽力而为 */
+    }
+    // 关键：__embed_set_wid 只影响「下一次」mpv spawn。若此刻已有存活的
+    // mpv 实例（PlayerOpen 复用不重启），wid=0 永远不会生效——表现为点了
+    // 「改用独立窗口」画面仍留在不可见的嵌入子窗（4K/125% 缩放黑屏）。
+    // 先关掉现存播放器，下一次 PlayerOpen 才会以 wid=0 独立窗口重新拉起。
+    try {
+      await callSidecar('PlayerClosePlayer', [], 5000)
+    } catch {
+      /* 无存活实例时忽略 */
     }
     return JSON.stringify({ ok: true, embedded: false })
   }
@@ -280,7 +324,7 @@ async function embedIntercept(method, args) {
     }
     if (!diag) return JSON.stringify({ version: '', revision: '', pid: 0, arrived: 0, logDir: '', logFail: 'sidecar-unavailable' })
     diag.arrived = s ? s.applyCount : 0
-    diag.logFail = s && s.xid ? '' : 'no-surface'
+    diag.logFail = s && (s.xid || s.hwnd) ? '' : 'no-surface'
     return JSON.stringify(diag)
   }
 
@@ -555,7 +599,7 @@ async function runSelfTest(win) {
       }
     }
     add('video_boot', st.running && !st.err, JSON.stringify(st).slice(0, 160))
-    const xid = videoSurface ? videoSurface.xid : 0
+    const xid = videoSurface ? (videoSurface.xid || videoSurface.hwnd) : 0
     let mpvWid = null
     try {
       // 跨平台读 mpv 的 --wid：Linux 用 pgrep；Windows 把 PS 片段写成 .ps1 再

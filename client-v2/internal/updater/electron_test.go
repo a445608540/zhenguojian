@@ -225,8 +225,19 @@ func TestElectronGateWithAppZipFullFlow(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.Kind != "manual" {
-		t.Fatalf("Linux 上应回落 manual，实际 %+v", plan)
+	// 平台分叉：Windows（ApplySupported=true）+ Electron 安装形态 → restart
+	// 计划（bat 自动替换 resources）；其余平台回落 manual 提示。两个分支都
+	// 是正确行为——原断言写死 manual 只在 Linux 成立，Windows 跑全套测试
+	// 时误报（electronFakeInstall 恰好满足 electronZipApplyPlan 的结构断言）。
+	if ApplySupported {
+		if plan.Kind != "restart" {
+			t.Fatalf("Windows Electron 安装形态应出 restart 计划，实际 %+v", plan)
+		}
+		if plan.BatPath == "" || plan.BatText == "" {
+			t.Fatalf("restart 计划缺 bat 内容：%+v", plan)
+		}
+	} else if plan.Kind != "manual" {
+		t.Fatalf("非 Windows 应回落 manual，实际 %+v", plan)
 	}
 	_ = root
 }

@@ -172,6 +172,10 @@ export interface PlayerStoreState {
   lastWatchPos: number
   /** V2-F：markEnded 幂等记号（已处理播完的集号；换集/seek 回片内重置） */
   eofHandledAt: number
+  /** 连播自动重试（fix 2026-11-26）：EOF 自动切集失败后的一次性 60s 重试句柄 */
+  autoNextRetryTimer: ReturnType<typeof setTimeout> | 0
+  /** 重试令牌：期间任何换集都换掉它，到点的定时器据此作废 */
+  autoNextRetryToken: string
   /** 本季真结局查到的下一季（v1 _check_next_season_after_end；查无=null） */
   nextSeason: NextSeasonHit | null
   hintTimer?: number
@@ -223,6 +227,8 @@ export const usePlayerStore = defineStore('player', {
     lastWatchAt: 0,
     lastWatchPos: 0,
     eofHandledAt: 0,
+    autoNextRetryTimer: 0,
+    autoNextRetryToken: '',
     // v3 web 模式（P1）：容器内无 mpv，播放面=原生 <video>+hls.js
     webMediaUrl: '',
     webVideo: null,
@@ -312,9 +318,12 @@ export const usePlayerStore = defineStore('player', {
 
     /** 核心：drama+chapter 原样对象交 PlayerOpen（Go 内部 resolve，前端不再预解析），index 1 起始 */
     async openEpisode(drama: Drama, ep: number, startPosSec = 0, chapterHint?: Chapter | null) {
+      console.log('[zgj-trace] openEpisode start ep=' + ep + ' t=' + new Date().toISOString())
+      this.cancelAutoNextRetry() // 任何换集（含连播自身成功路径）都作废挂起的自动重试
       let chapter = chapterHint ?? null
       if (!chapter) {
         const detail = await api.detail(drama)
+        console.log('[zgj-trace] detail done ep=' + ep + ' t=' + new Date().toISOString())
         // ?drama=<id> 简写链接只有 id：用详情回填标题/总集数（hasNextEpisode 依赖 episodes）
         if (detail.drama) {
           const d = detail.drama
@@ -364,6 +373,7 @@ export const usePlayerStore = defineStore('player', {
         return
       }
       const snap = await api.playerOpen(drama, chapter, ep, this.quality)
+      console.log('[zgj-trace] playerOpen done ep=' + ep + ' t=' + new Date().toISOString())
       /* ⚠ 发版前本机试跑补：倍速偏好要在这里**先读一次存住**。
          上一版我把判断写成 `if (this.speed !== 1)`，而下一行
          `applySnapshot(snap)` 会用核心回读的 speed（新会话固定 1.0）
@@ -398,8 +408,11 @@ export const usePlayerStore = defineStore('player', {
       if (startPosSec > 0) await this.seek(startPosSec)
     },
 
-    /** 播完换下一集：沿用 drama，集号+1（chapter 由 detail 重新取） */
-    async playNext() {
+    /** 播完换下一集：沿用 drama，集号+1（chapter 由 detail 重新取）。
+     *  auto=true 表示这是「播完自动连播」路径：失败时安排一次 60s 后自动重试
+     *  （上游限流/风控常是分钟级窗口，核心会带 retryAt 退避提示；只重试一次
+     *  防止把瞬时失败放大成无限循环——fix 2026-11-26 连播卡死系列）。 */
+    async playNext(auto = false) {
       if (!this.drama || !this.hasNextEpisode) return
       this.loading = true
       this.error = ''
@@ -407,9 +420,32 @@ export const usePlayerStore = defineStore('player', {
         await this.openEpisode(this.drama, this.episodeIndex + 1, 0)
       } catch (e) {
         this.error = friendlyError(e) || t('player.nextOpenFailed')
+        if (auto) this.scheduleAutoNextRetry()
       } finally {
         this.loading = false
       }
+    },
+
+    /** 连播自动重试的一次性定时器；openEpisode（任何手动/自动换集）即作废。 */
+    scheduleAutoNextRetry() {
+      this.cancelAutoNextRetry()
+      const token = `${this.episodeIndex}:${Date.now()}`
+      this.autoNextRetryToken = token
+      this.autoNextRetryTimer = setTimeout(() => {
+        this.autoNextRetryTimer = 0
+        // 期间用户动了（手动换集改了 token / seek 回片内 eof=false / 关了连播）就不重试
+        if (this.autoNextRetryToken !== token) return
+        if (!this.autoplay || !this.eof || !this.hasNextEpisode || !this.drama) return
+        this.status = t('player.endedAutoplay')
+        void this.playNext(true) // 重试仍按自动路径：再失败也只到这一层为止
+      }, 60_000)
+    },
+    cancelAutoNextRetry() {
+      if (this.autoNextRetryTimer) {
+        clearTimeout(this.autoNextRetryTimer)
+        this.autoNextRetryTimer = 0
+      }
+      this.autoNextRetryToken = ''
     },
 
     /** V2-F：上一集（⏮ 按钮）；与 playNext 对称，首集不可调（getters 兜底） */
@@ -645,7 +681,7 @@ export const usePlayerStore = defineStore('player', {
       }
       if (this.autoplay && !this.demoMode && this.hasNextEpisode) {
         this.status = t('player.endedAutoplay')
-        void this.playNext()
+        void this.playNext(true)
         return
       }
       this.status = t('player.endedNext')
@@ -976,6 +1012,7 @@ export const usePlayerStore = defineStore('player', {
 
     detach() {
       this.stopTicker()
+      this.cancelAutoNextRetry() // 离开播放页：挂起的连播自动重试一并作废
       if (this.hintTimer) {
         clearTimeout(this.hintTimer)
         this.hintTimer = undefined

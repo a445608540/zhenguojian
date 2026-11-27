@@ -473,16 +473,22 @@ async function preloadNext() {
   const drama = store.drama
   const next = chapters.value[store.episodeIndex] // episodeIndex 1 起 → [ep]=下一集
   if (!drama || !next || store.demoMode) return
+  console.log('[zgj-trace] preloadEpisode ep=' + (store.episodeIndex + 1) + ' t=' + new Date().toISOString())
   try {
     await api.preloadEpisode(drama, next, store.episodeIndex + 1, store.quality === 'auto' ? 0 : Number(store.quality))
+    console.log('[zgj-trace] preloadEpisode done ep=' + (store.episodeIndex + 1) + ' t=' + new Date().toISOString())
   } catch {
     /* v1 同款：预缓冲失败不影响播放 */
   }
 }
 watch(
-  () => [store.opened, store.episodeIndex] as const,
-  ([opened]) => {
-    if (opened && chapters.value.length) void preloadNext()
+  () => [store.opened, store.episodeIndex, chapters.value.length] as const,
+  ([opened, , chLen]) => {
+    /* chLen 必须进 watch 源：选集列表（api.detail）通常在会话建立**之后**才
+       到位——旧写法只盯 opened/episodeIndex，chapters 到货时不再触发，
+       预缓冲在正常导航路径下一次都不会跑（实机 player.log/app.log 双向
+       佐证：ep4 切集缓存 0 命中、app.log 无 preload 记录）。 */
+    if (opened && chLen) void preloadNext()
   }
 )
 
